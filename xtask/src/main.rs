@@ -8,14 +8,14 @@ const SIGNING_IDENTITY: &str = "Developer ID Application";
 const SPARKLE_VERSION: &str = "2.9.0";
 const SPARKLE_RELEASE_URL: &str =
     "https://github.com/sparkle-project/Sparkle/releases/download/2.9.0/Sparkle-for-Swift-Package-Manager.zip";
-const SPARKLE_KEY_ACCOUNT: &str = "CharlonTank-agents-sleep-preventer";
+const SPARKLE_KEY_ACCOUNT: &str = "CharlonTank-sentinel";
 const LEGACY_SPARKLE_KEY_ACCOUNT: &str = "CharlonTank-claude-sleep-preventer";
 const SPARKLE_APPCAST_ASSET_NAME: &str = "appcast.xml";
-const GITHUB_REPO: &str = "CharlonTank/agents-sleep-preventer";
+const GITHUB_REPO: &str = "Aravindargutus/sentinel";
 const OWNED_HOOK_MARKERS: [&str; 4] = [
-    "AgentsSleepPreventer.app/Contents/MacOS/asp",
-    "/usr/local/bin/asp",
-    "/usr/local/bin/agents-sleep-preventer",
+    "Sentinel.app/Contents/MacOS/sentinel",
+    "/usr/local/bin/sentinel",
+    "/usr/local/bin/sentinel-compat",
     "claude-sleep-preventer",
 ];
 
@@ -26,7 +26,7 @@ struct AppcastArtifacts {
 
 #[derive(Parser)]
 #[command(name = "xtask")]
-#[command(about = "Build tasks for Agents Sleep Preventer")]
+#[command(about = "Build tasks for Sentinel")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -112,7 +112,7 @@ fn complete_test(skip_notarize: bool, keep_model: bool) -> Result<()> {
     // Step 3: Open DMG
     println!("\n>>> Step 3: Opening DMG...");
     let version = get_version()?;
-    let dmg_name = format!("AgentsSleepPreventer-{}.dmg", version);
+    let dmg_name = format!("Sentinel-{}.dmg", version);
     run("open", &[&dmg_name])?;
 
     println!("\n=== Test ready! ===");
@@ -249,7 +249,7 @@ fn release_tag_url(version: &str) -> String {
 }
 
 fn release_title(version: &str) -> String {
-    format!("Agents Sleep Preventer {}", version)
+    format!("Sentinel {}", version)
 }
 
 fn copy_with_ditto(src: &Path, dst: &Path) -> Result<()> {
@@ -269,7 +269,7 @@ fn copy_with_ditto(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn codesign_runtime(path: &Path) -> Result<()> {
+fn codesign_runtime(path: &Path, identity: &str) -> Result<()> {
     run(
         "codesign",
         &[
@@ -277,13 +277,17 @@ fn codesign_runtime(path: &Path) -> Result<()> {
             "--options",
             "runtime",
             "--sign",
-            SIGNING_IDENTITY,
+            identity,
             path.to_str().unwrap(),
         ],
     )
 }
 
-fn codesign_runtime_with_entitlements(path: &Path, entitlements: &Path) -> Result<()> {
+fn codesign_runtime_with_entitlements(
+    path: &Path,
+    entitlements: &Path,
+    identity: &str,
+) -> Result<()> {
     run(
         "codesign",
         &[
@@ -293,21 +297,16 @@ fn codesign_runtime_with_entitlements(path: &Path, entitlements: &Path) -> Resul
             "--entitlements",
             entitlements.to_str().unwrap(),
             "--sign",
-            SIGNING_IDENTITY,
+            identity,
             path.to_str().unwrap(),
         ],
     )
 }
 
-fn codesign_dmg(path: &Path) -> Result<()> {
+fn codesign_dmg(path: &Path, identity: &str) -> Result<()> {
     run(
         "codesign",
-        &[
-            "--force",
-            "--sign",
-            SIGNING_IDENTITY,
-            path.to_str().unwrap(),
-        ],
+        &["--force", "--sign", identity, path.to_str().unwrap()],
     )?;
     run(
         "codesign",
@@ -374,7 +373,7 @@ fn build_release_notes(version: &str, output_path: &Path) -> Result<()> {
     }
 
     let notes = format!(
-        "# Agents Sleep Preventer {version}\n\nThis release includes improvements and fixes.\n\nSee the full release notes on GitHub:\n{release_url}\n",
+        "# Sentinel {version}\n\nThis release includes improvements and fixes.\n\nSee the full release notes on GitHub:\n{release_url}\n",
         release_url = release_tag_url(version)
     );
     fs::write(output_path, notes)?;
@@ -390,12 +389,12 @@ fn generate_appcast(version: &str) -> Result<AppcastArtifacts> {
     }
     fs::create_dir_all(&staging_dir)?;
 
-    let dmg_name = format!("AgentsSleepPreventer-{}.dmg", version);
+    let dmg_name = format!("Sentinel-{}.dmg", version);
     let dmg_source = Path::new(&dmg_name);
     let dmg_staging_path = staging_dir.join(&dmg_name);
     fs::copy(dmg_source, &dmg_staging_path)?;
 
-    let release_notes_path = staging_dir.join(format!("AgentsSleepPreventer-{}.md", version));
+    let release_notes_path = staging_dir.join(format!("Sentinel-{}.md", version));
     build_release_notes(version, &release_notes_path)?;
 
     let appcast_path = staging_dir.join(SPARKLE_APPCAST_ASSET_NAME);
@@ -465,12 +464,12 @@ fn generate_appcast(version: &str) -> Result<AppcastArtifacts> {
 
 fn build_dmg(skip_notarize: bool) -> Result<()> {
     let version = get_version()?;
-    let dmg_name = format!("AgentsSleepPreventer-{}.dmg", version);
+    let dmg_name = format!("Sentinel-{}.dmg", version);
     let sparkle_root = ensure_sparkle()?;
     let sparkle_framework_slice = sparkle_root.join("Sparkle.xcframework/macos-arm64_x86_64");
     let sparkle_framework = sparkle_framework_slice.join("Sparkle.framework");
 
-    println!("=== Building Agents Sleep Preventer v{} DMG ===\n", version);
+    println!("=== Building Sentinel v{} DMG ===\n", version);
 
     // Step 1: Build release
     println!("[1/10] Building release...");
@@ -498,7 +497,7 @@ fn build_dmg(skip_notarize: bool) -> Result<()> {
             "-Xlinker",
             "@executable_path/../Frameworks",
             "-o",
-            "target/release/AgentsSleepPreventer",
+            "target/release/Sentinel",
         ],
     )?;
 
@@ -526,7 +525,7 @@ fn build_dmg(skip_notarize: bool) -> Result<()> {
     // Step 5: Create app bundle
     println!("[5/10] Creating app bundle...");
     let bundle_dir = Path::new("target/release/bundle");
-    let app_dir = bundle_dir.join("AgentsSleepPreventer.app");
+    let app_dir = bundle_dir.join("Sentinel.app");
     let contents_dir = app_dir.join("Contents");
     let macos_dir = contents_dir.join("MacOS");
     let frameworks_dir = contents_dir.join("Frameworks");
@@ -542,11 +541,11 @@ fn build_dmg(skip_notarize: bool) -> Result<()> {
 
     // Copy main app binary (Swift)
     fs::copy(
-        "target/release/AgentsSleepPreventer",
-        macos_dir.join("AgentsSleepPreventer"),
+        "target/release/Sentinel",
+        macos_dir.join("Sentinel"),
     )?;
     // Copy Rust CLI binary
-    fs::copy("target/release/asp", macos_dir.join("asp"))?;
+    fs::copy("target/release/sentinel", macos_dir.join("sentinel"))?;
     fs::copy("Info.plist", contents_dir.join("Info.plist"))?;
     fs::copy("AppIcon.icns", resources_dir.join("AppIcon.icns"))?;
     copy_with_ditto(
@@ -562,20 +561,31 @@ fn build_dmg(skip_notarize: bool) -> Result<()> {
     fs::copy(whisper_cli_path, resources_dir.join("whisper-cli"))?;
 
     // Step 6: Sign bundled binaries and Sparkle before the app bundle itself
-    println!("[6/10] Signing bundled binaries...");
-    codesign_runtime(&macos_dir.join("asp"))?;
-    codesign_runtime(&resources_dir.join("globe-listener"))?;
-    codesign_runtime(&resources_dir.join("whisper-cli"))?;
+    // Use ad-hoc signing ("-") for local test builds; Developer ID for release.
+    let identity = if skip_notarize { "-" } else { SIGNING_IDENTITY };
+    println!(
+        "[6/10] Signing bundled binaries (identity: {})...",
+        identity
+    );
+    codesign_runtime(&macos_dir.join("sentinel"), identity)?;
+    codesign_runtime(&resources_dir.join("globe-listener"), identity)?;
+    codesign_runtime(&resources_dir.join("whisper-cli"), identity)?;
     let sparkle_bundle = frameworks_dir.join("Sparkle.framework");
-    codesign_runtime(&sparkle_bundle.join("Versions/B/Autoupdate"))?;
-    codesign_runtime(&sparkle_bundle.join("Versions/B/XPCServices/Downloader.xpc"))?;
-    codesign_runtime(&sparkle_bundle.join("Versions/B/XPCServices/Installer.xpc"))?;
-    codesign_runtime(&sparkle_bundle.join("Versions/B/Updater.app"))?;
-    codesign_runtime(&sparkle_bundle)?;
+    codesign_runtime(&sparkle_bundle.join("Versions/B/Autoupdate"), identity)?;
+    codesign_runtime(
+        &sparkle_bundle.join("Versions/B/XPCServices/Downloader.xpc"),
+        identity,
+    )?;
+    codesign_runtime(
+        &sparkle_bundle.join("Versions/B/XPCServices/Installer.xpc"),
+        identity,
+    )?;
+    codesign_runtime(&sparkle_bundle.join("Versions/B/Updater.app"), identity)?;
+    codesign_runtime(&sparkle_bundle, identity)?;
 
     // Step 7: Sign the app with entitlements
     println!("[7/10] Signing app with entitlements...");
-    codesign_runtime_with_entitlements(&app_dir, Path::new("Entitlements.plist"))?;
+    codesign_runtime_with_entitlements(&app_dir, Path::new("Entitlements.plist"), identity)?;
 
     // Step 8: Create DMG staging folder with Applications symlink
     println!("[8/10] Creating DMG staging folder...");
@@ -586,7 +596,7 @@ fn build_dmg(skip_notarize: bool) -> Result<()> {
     fs::create_dir_all(staging_dir)?;
 
     // Copy app to staging preserving Sparkle framework symlinks and code signatures
-    copy_with_ditto(&app_dir, &staging_dir.join("AgentsSleepPreventer.app"))?;
+    copy_with_ditto(&app_dir, &staging_dir.join("Sentinel.app"))?;
 
     // Create Applications symlink - THIS IS THE KEY PART
     #[cfg(unix)]
@@ -602,7 +612,7 @@ fn build_dmg(skip_notarize: bool) -> Result<()> {
         &[
             "create",
             "-volname",
-            "Agents Sleep Preventer",
+            "Sentinel",
             "-srcfolder",
             staging_dir.to_str().unwrap(),
             "-ov",
@@ -613,7 +623,7 @@ fn build_dmg(skip_notarize: bool) -> Result<()> {
     )?;
 
     println!("  Signing DMG...");
-    codesign_dmg(Path::new(&dmg_name))?;
+    codesign_dmg(Path::new(&dmg_name), identity)?;
 
     // Cleanup staging
     fs::remove_dir_all(staging_dir)?;
@@ -767,7 +777,7 @@ fn clean_codex_hooks(home: &Path) -> Result<()> {
 }
 
 fn clean(keep_model: bool) -> Result<()> {
-    println!("=== Agents Sleep Preventer Cleanup ===\n");
+    println!("=== Sentinel Cleanup ===\n");
     if keep_model {
         println!("(Keeping Whisper models)\n");
     }
@@ -775,14 +785,14 @@ fn clean(keep_model: bool) -> Result<()> {
     // Kill running processes
     println!("Killing running processes...");
     let _ = Command::new("pkill")
-        .args(["-f", "/AgentsSleepPreventer.app/Contents/MacOS/asp"])
+        .args(["-f", "/Sentinel.app/Contents/MacOS/sentinel"])
         .status();
-    let _ = Command::new("pkill").args(["-x", "asp"]).status();
+    let _ = Command::new("pkill").args(["-x", "sentinel"]).status();
     let _ = Command::new("pkill")
         .args(["-f", "claude-sleep-preventer"])
         .status();
     let _ = Command::new("pkill")
-        .args(["-f", "AgentsSleepPreventer"])
+        .args(["-f", "Sentinel"])
         .status();
     let _ = Command::new("pkill")
         .args(["-f", "ClaudeSleepPreventer"])
@@ -790,29 +800,29 @@ fn clean(keep_model: bool) -> Result<()> {
 
     // Remove app from Applications
     println!("Removing app...");
-    let _ = fs::remove_dir_all("/Applications/AgentsSleepPreventer.app");
+    let _ = fs::remove_dir_all("/Applications/Sentinel.app");
     let _ = fs::remove_dir_all("/Applications/ClaudeSleepPreventer.app");
 
     // Remove app data
     println!("Removing app data...");
     if let Some(home) = dirs::home_dir() {
         clean_app_support_dir(
-            &home.join("Library/Application Support/AgentsSleepPreventer"),
+            &home.join("Library/Application Support/Sentinel"),
             keep_model,
         )?;
         clean_app_support_dir(
             &home.join("Library/Application Support/ClaudeSleepPreventer"),
             keep_model,
         )?;
-        clean_app_support_dir(&home.join(".local/share/AgentsSleepPreventer"), keep_model)?;
+        clean_app_support_dir(&home.join(".local/share/Sentinel"), keep_model)?;
         clean_app_support_dir(&home.join(".local/share/ClaudeSleepPreventer"), keep_model)?;
 
-        let _ = fs::remove_dir_all(home.join("Library/Logs/AgentsSleepPreventer"));
+        let _ = fs::remove_dir_all(home.join("Library/Logs/Sentinel"));
         let _ = fs::remove_dir_all(home.join("Library/Logs/ClaudeSleepPreventer"));
-        let _ = fs::remove_dir_all(home.join("Library/Caches/AgentsSleepPreventer"));
+        let _ = fs::remove_dir_all(home.join("Library/Caches/Sentinel"));
         let _ = fs::remove_dir_all(home.join("Library/Caches/ClaudeSleepPreventer"));
         let _ = fs::remove_file(
-            home.join("Library/Preferences/com.charlontank.agents-sleep-preventer.plist"),
+            home.join("Library/Preferences/com.charlontank.sentinel.plist"),
         );
         let _ = fs::remove_file(
             home.join("Library/Preferences/com.charlontank.claude-sleep-preventer.plist"),
@@ -822,7 +832,7 @@ fn clean(keep_model: bool) -> Result<()> {
         println!("Removing LaunchAgents...");
         let uid = run_output("id", &["-u"])?;
         for label in [
-            "com.charlontank.agents-sleep-preventer.plist",
+            "com.charlontank.sentinel.plist",
             "com.charlontank.claude-sleep-preventer.plist",
         ] {
             let launch_agent = home.join("Library/LaunchAgents").join(label);
@@ -885,8 +895,8 @@ fn clean(keep_model: bool) -> Result<()> {
             .args(["rm", "-f", sudoers_path])
             .status();
     }
-    let _ = fs::remove_file("/usr/local/bin/asp");
-    let _ = fs::remove_file("/usr/local/bin/agents-sleep-preventer");
+    let _ = fs::remove_file("/usr/local/bin/sentinel");
+    let _ = fs::remove_file("/usr/local/bin/sentinel-compat");
     let _ = fs::remove_file("/usr/local/bin/claude-sleep-preventer");
 
     // Remove whisper-cli and models (Homebrew + local build)
@@ -905,7 +915,7 @@ fn clean(keep_model: bool) -> Result<()> {
     println!("Resetting TCC permissions...");
     for permission in ["Microphone", "Accessibility", "ListenEvent"] {
         for bundle_id in [
-            "com.charlontank.agents-sleep-preventer",
+            "com.charlontank.sentinel",
             "com.charlontank.claude-sleep-preventer",
         ] {
             let _ = Command::new("tccutil")
@@ -922,9 +932,9 @@ fn clean(keep_model: bool) -> Result<()> {
 
     // Unmount any DMG
     println!("Unmounting DMG...");
-    if Path::new("/Volumes/Agents Sleep Preventer").exists() {
+    if Path::new("/Volumes/Sentinel").exists() {
         let _ = Command::new("hdiutil")
-            .args(["detach", "/Volumes/Agents Sleep Preventer"])
+            .args(["detach", "/Volumes/Sentinel"])
             .status();
     }
     if Path::new("/Volumes/Claude Sleep Preventer").exists() {
@@ -967,9 +977,9 @@ fn clean_app_support_dir(dir: &Path, keep_model: bool) -> Result<()> {
 }
 
 fn replace_app(open_app: bool) -> Result<()> {
-    let app_dir = Path::new("/Applications/AgentsSleepPreventer.app");
+    let app_dir = Path::new("/Applications/Sentinel.app");
     if !app_dir.exists() {
-        bail!("Missing /Applications/AgentsSleepPreventer.app");
+        bail!("Missing /Applications/Sentinel.app");
     }
     let sparkle_root = ensure_sparkle()?;
     let sparkle_framework_slice = sparkle_root.join("Sparkle.xcframework/macos-arm64_x86_64");
@@ -993,7 +1003,7 @@ fn replace_app(open_app: bool) -> Result<()> {
             "-Xlinker",
             "@executable_path/../Frameworks",
             "-o",
-            "target/release/AgentsSleepPreventer",
+            "target/release/Sentinel",
         ],
     )?;
     run(
@@ -1006,13 +1016,13 @@ fn replace_app(open_app: bool) -> Result<()> {
         ],
     )?;
 
-    let bin_path = app_dir.join("Contents/MacOS/asp");
-    let menubar_path = app_dir.join("Contents/MacOS/AgentsSleepPreventer");
+    let bin_path = app_dir.join("Contents/MacOS/sentinel");
+    let menubar_path = app_dir.join("Contents/MacOS/Sentinel");
     let plist_path = app_dir.join("Contents/Info.plist");
     let resources_dir = app_dir.join("Contents/Resources");
     let frameworks_dir = app_dir.join("Contents/Frameworks");
-    fs::copy("target/release/asp", &bin_path)?;
-    fs::copy("target/release/AgentsSleepPreventer", &menubar_path)?;
+    fs::copy("target/release/sentinel", &bin_path)?;
+    fs::copy("target/release/Sentinel", &menubar_path)?;
     fs::create_dir_all(&resources_dir)?;
     fs::create_dir_all(&frameworks_dir)?;
     fs::copy(
@@ -1048,7 +1058,7 @@ fn replace_app(open_app: bool) -> Result<()> {
 fn verify_appcast_file(version: &str, appcast_path: &Path) -> Result<()> {
     let content = fs::read_to_string(appcast_path)
         .with_context(|| format!("Failed to read {}", appcast_path.display()))?;
-    let dmg_name = format!("AgentsSleepPreventer-{}.dmg", version);
+    let dmg_name = format!("Sentinel-{}.dmg", version);
     let required = [
         version.to_string(),
         dmg_name,
@@ -1169,7 +1179,7 @@ fn ensure_github_release(version: &str, release_notes_path: &Path, target: &str)
 
 fn upload_release_assets(version: &str, appcast_path: &Path) -> Result<()> {
     let tag = format!("v{}", version);
-    let dmg_name = format!("AgentsSleepPreventer-{}.dmg", version);
+    let dmg_name = format!("Sentinel-{}.dmg", version);
     run(
         "gh",
         &[
@@ -1187,7 +1197,7 @@ fn upload_release_assets(version: &str, appcast_path: &Path) -> Result<()> {
 
 fn verify_uploaded_release(version: &str) -> Result<()> {
     let tag = format!("v{}", version);
-    let dmg_name = format!("AgentsSleepPreventer-{}.dmg", version);
+    let dmg_name = format!("Sentinel-{}.dmg", version);
     let release_json = run_output(
         "gh",
         &[
@@ -1248,7 +1258,7 @@ fn verify_uploaded_release(version: &str) -> Result<()> {
 }
 
 fn verify_latest_appcast(version: &str) -> Result<()> {
-    let dmg_name = format!("AgentsSleepPreventer-{}.dmg", version);
+    let dmg_name = format!("Sentinel-{}.dmg", version);
     let url = latest_appcast_url();
 
     for attempt in 1..=5 {

@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key>
-    <string>AgentsSleepPreventer</string>
+    <string>Sentinel</string>
     <key>CFBundleIdentifier</key>
-    <string>com.charlontank.agents-sleep-preventer</string>
+    <string>com.charlontank.sentinel</string>
     <key>CFBundleName</key>
-    <string>Agents Sleep Preventer</string>
+    <string>Sentinel</string>
     <key>CFBundleDisplayName</key>
-    <string>Agents Sleep Preventer</string>
+    <string>Sentinel</string>
     <key>CFBundleVersion</key>
     <string>4.0.0</string>
     <key>CFBundleShortVersionString</key>
@@ -23,7 +23,7 @@
     <key>LSUIElement</key>
     <true/>
     <key>SUFeedURL</key>
-    <string>https://github.com/CharlonTank/agents-sleep-preventer/releases/latest/download/appcast.xml</string>
+    <string>https://github.com/Aravindargutus/sentinel/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key>
     <string>wJFwQ6AW9va82tJQ8QWvo2ezKV3jHhbfYgUsaM6ISCc=</string>
     <key>SUEnableAutomaticChecks</key>
@@ -37,8 +37,8 @@
     <key>NSMicrophoneUsageDescription</key>
     <string>Pour la dictée vocale speech-to-text (Fn+Shift).</string>
     <key>NSInputMonitoringUsageDescription</key>
-    <string>Pour détecter le raccourci Fn+Shift.</string>
+    <string>Pour détecter le raccourci Fn+Shift et mesurer l'inactivité avant le verrouillage de confidentialité.</string>
     <key>NSAccessibilityUsageDescription</key>
-    <string>Pour détecter les raccourcis clavier et insérer le texte transcrit.</string>
+    <string>Pour détecter les raccourcis clavier, insérer le texte transcrit et gérer le verrouillage de confidentialité.</string>
 </dict>
 </plist>

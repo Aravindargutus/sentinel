@@ -53,8 +53,10 @@ This removes:
 
 ## Uninstall
 
-- `asp uninstall` removes app data by default; use `-k`/`--keep-model` to preserve Whisper models (~500 MB).
-- `asp install` configures Claude Code hooks in `~/.claude/settings.json` and Codex hooks in `~/.codex/hooks.json`; it also enables `codex_hooks = true` in `~/.codex/config.toml`.
+- `sentinel uninstall` removes app data by default; use `-k`/`--keep-model` to preserve Whisper models (~500 MB).
+- `sentinel install` configures Claude Code hooks in `~/.claude/settings.json` and Codex hooks in `~/.codex/hooks.json`; it also enables `codex_hooks = true` in `~/.codex/config.toml`.
+- Claude Desktop/Cowork support is process-based, not hook-based. The running menu bar app/background agent detects the main `Claude.app` process, keeps the Mac awake while it is open, and re-enables sleep only when no CLI sessions or Claude Desktop process remain active.
+- Privacy lock uses the real macOS lock screen (`CGSession -suspend`) after local keyboard/mouse idle time while protected work is active. It uses a listen-only event tap for idle detection and must never swallow user input or implement a custom unlock gesture. By default it locks CLI sessions but not Claude Desktop/Cowork, because Chrome/computer-use tasks may need an unlocked graphical session.
 
 ## Release Process
 
@@ -69,9 +71,9 @@ To publish a new version:
 
 **IMPORTANT**: Update the version number in README.md download links when releasing a new version.
 
-**IMPORTANT**: The menu bar app uses Sparkle with `https://github.com/CharlonTank/agents-sleep-preventer/releases/latest/download/appcast.xml` as the feed URL. Keep semver tags in the `vX.Y.Z` format and publish both the DMG and `appcast.xml` asset on every release.
+**IMPORTANT**: The menu bar app uses Sparkle with `https://github.com/Aravindargutus/sentinel/releases/latest/download/appcast.xml` as the feed URL. Keep semver tags in the `vX.Y.Z` format and publish both the DMG and `appcast.xml` asset on every release.
 
-**IMPORTANT**: Sparkle appcast signing prefers the keychain account `"CharlonTank-agents-sleep-preventer"` and falls back to the legacy `"CharlonTank-claude-sleep-preventer"` account while migrating existing developer machines.
+**IMPORTANT**: Sparkle appcast signing prefers the keychain account `"CharlonTank-sentinel"` and falls back to the legacy `"CharlonTank-claude-sleep-preventer"` account while migrating existing developer machines.
 
 ## macOS Permissions Notes
 

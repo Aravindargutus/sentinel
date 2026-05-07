@@ -2,15 +2,15 @@
 members = [".", "xtask"]
 
 [package]
-name = "agents-sleep-preventer"
+name = "sentinel"
 version = "4.0.0"
 edition = "2021"
 description = "Keep your Mac awake while coding agents are working"
 license = "MIT"
-repository = "https://github.com/CharlonTank/agents-sleep-preventer"
+repository = "https://github.com/Aravindargutus/sentinel"
 
 [[bin]]
-name = "asp"
+name = "sentinel"
 path = "src/main.rs"
 
 [dependencies]
@@ -37,6 +37,9 @@ core-graphics = "0.24"  # CGEventTap for key monitoring
 dispatch = "0.2"
 
 [features]
+# Declared (not gated) because the transitive `objc` 0.2.7 crate uses
+# `#[cfg(feature = "cargo-clippy")]` internally; declaring the feature here
+# silences hundreds of "unexpected cfg condition value" warnings.
 cargo-clippy = []
 
 [profile.release]
