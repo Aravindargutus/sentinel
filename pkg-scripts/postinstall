@@ -1,6 +1,8 @@
 #!/bin/bash
+# Configure Claude Code hooks and LaunchAgent for login startup.
 
-# Configure Claude Code hooks and LaunchAgent for login startup
+set -u
+
 APP_CLI="/Applications/AgentsSleepPreventer.app/Contents/MacOS/asp"
 CLI="/usr/local/bin/asp"
 
@@ -13,10 +15,14 @@ elif [ -x "$CLI" ]; then
     "$CLI" install -y
 fi
 
-# Get logged in user
-CONSOLE_USER=$(stat -f %Su /dev/console)
-
-# Try to launch the app in the user's context using su (not sudo)
-su - "$CONSOLE_USER" -c "/usr/bin/open /Applications/AgentsSleepPreventer.app" &
+# Get the logged-in console user. Defense in depth: validate the value
+# before passing it to `su -c "..."` — macOS usernames can't contain
+# shell metacharacters in practice, but a corrupted /dev/console state
+# shouldn't get to inject into the shell.  (L1 from the security review.)
+CONSOLE_USER=$(stat -f %Su /dev/console 2>/dev/null || true)
+if [[ "$CONSOLE_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] && [ "$CONSOLE_USER" != "root" ]; then
+    # Launch the app in the user's context using su (not sudo).
+    su - "$CONSOLE_USER" -c "/usr/bin/open /Applications/AgentsSleepPreventer.app" &
+fi
 
 exit 0

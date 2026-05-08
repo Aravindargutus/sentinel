@@ -546,8 +546,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .appendingPathComponent("Contents/MacOS/asp")
             .path
         let realUser = NSUserName()
-        let command = "SUDO_USER=\(realUser) \(cliPath) install -y"
-        let applescript = "do shell script \"\(escapeForAppleScript(command))\" with administrator privileges"
+        // SECURITY: typed (env, program, args) form with per-token shell
+        // quoting, instead of pasting `realUser` and `cliPath` into a
+        // shell string. See `adminAppleScript` doc comment for context.
+        let applescript = adminAppleScript(
+            env: [("SUDO_USER", realUser)],
+            program: cliPath,
+            args: ["install", "-y"]
+        )
 
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process()
@@ -608,6 +614,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
+    /// SECURITY: wrap `s` in POSIX shell single quotes, escaping embedded
+    /// single quotes via the canonical `'\''` pattern. Result is safe to
+    /// embed as a single argv token in `/bin/sh -c "..."` — the shell will
+    /// not perform expansion or interpret metacharacters on the contents.
+    /// Mirrors the Rust `authorization::shell_single_quote` for consistency.
+    private func shellSingleQuote(_ s: String) -> String {
+        return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// SECURITY: build an AppleScript "do shell script ... with administrator
+    /// privileges" string from a typed `(env, program, args)` triple instead
+    /// of pasting raw strings together. Each component is shell-quoted so a
+    /// `realUser` containing `;` or `$()` (rare on macOS but possible on
+    /// AD-bound systems) cannot inject shell commands when the script runs
+    /// as root via securityd.
+    ///
+    /// This is the Swift sibling of the `execute_with_privileges` API in
+    /// `src/authorization.rs`. The previous code built `command =
+    /// "SUDO_USER=\(user) \(path) install -y"` and only escaped for the
+    /// AppleScript string literal — `do shell script` then handed the
+    /// resulting string to `/bin/sh -c`, where shell metacharacters in
+    /// `realUser` would have been interpreted and run as root.
+    private func adminAppleScript(env: [(String, String)],
+                                  program: String,
+                                  args: [String]) -> String {
+        var sh = ""
+        for (k, v) in env {
+            sh += "\(k)=\(shellSingleQuote(v)) "
+        }
+        sh += shellSingleQuote(program)
+        for arg in args {
+            sh += " " + shellSingleQuote(arg)
+        }
+        return "do shell script \"\(escapeForAppleScript(sh))\" with administrator privileges"
+    }
+
     private func showUninstallDialog() {
         let alert = NSAlert()
         alert.messageText = "Uninstall Agents Sleep Preventer"
@@ -666,8 +708,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .appendingPathComponent("Contents/MacOS/asp")
             .path
         let realUser = NSUserName()
-        let command = (["SUDO_USER=\(realUser)", cliPath] + args).joined(separator: " ")
-        let applescript = "do shell script \"\(escapeForAppleScript(command))\" with administrator privileges"
+        // SECURITY: typed form, see install handler above.
+        let applescript = adminAppleScript(
+            env: [("SUDO_USER", realUser)],
+            program: cliPath,
+            args: args
+        )
 
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process()

@@ -35,10 +35,10 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Pour la dictée vocale speech-to-text (Fn+Shift).</string>
+    <string>Records audio for speech-to-text dictation when you hold Fn+Shift. Audio is processed locally by the bundled Whisper model and never leaves your Mac.</string>
     <key>NSInputMonitoringUsageDescription</key>
-    <string>Pour détecter le raccourci Fn+Shift et mesurer l'inactivité avant le verrouillage de confidentialité.</string>
+    <string>Detects the Fn+Shift hotkey to start and stop dictation, and measures keyboard idleness for privacy auto-lock.</string>
     <key>NSAccessibilityUsageDescription</key>
-    <string>Pour détecter les raccourcis clavier, insérer le texte transcrit et gérer le verrouillage de confidentialité.</string>
+    <string>Detects keyboard shortcuts, types transcribed text into the focused window, and manages privacy auto-lock.</string>
 </dict>
 </plist>

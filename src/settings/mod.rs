@@ -88,20 +88,19 @@ impl AppSettings {
         }
     }
 
-    /// Save settings to disk
+    /// Save settings to disk via the atomic-write helper. Closes the
+    /// partial-write corruption window (a process killed mid-write would
+    /// previously leave a truncated settings.json) and provides defense
+    /// against same-user symlink redirection at the settings path.
+    /// (Audit follow-up to the M6 family.)
     pub fn save(&self) -> Result<(), String> {
         let path = Self::settings_path();
-
-        // Ensure parent directory exists
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create settings directory: {}", e))?;
-        }
 
         let content = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize settings: {}", e))?;
 
-        fs::write(&path, content).map_err(|e| format!("Failed to write settings: {}", e))
+        crate::atomic_write::atomic_write(&path, content.as_bytes(), 0o644)
+            .map_err(|e| format!("Failed to write settings: {}", e))
     }
 
     /// Get the list of supported languages for speech-to-text

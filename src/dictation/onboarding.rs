@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,13 +21,19 @@ fn is_first_launch() -> bool {
     !get_prefs_path().exists() && !get_legacy_prefs_path().exists()
 }
 
-/// Mark that onboarding has been completed
+/// Mark that onboarding has been completed.
+///
+/// Uses the atomic-write helper for partial-write protection and same-user
+/// symlink-redirection defense. Failure is silently ignored — if we can't
+/// persist the marker, the worst that happens is the user sees onboarding
+/// again on next launch. (Audit follow-up to the M6 family.)
 fn mark_onboarding_complete() {
     let prefs_path = get_prefs_path();
-    if let Some(parent) = prefs_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(&prefs_path, "onboarding_complete=true\n");
+    let _ = crate::atomic_write::atomic_write(
+        &prefs_path,
+        b"onboarding_complete=true\n",
+        0o644,
+    );
 }
 
 fn get_prefs_path() -> PathBuf {

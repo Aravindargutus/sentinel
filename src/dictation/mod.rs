@@ -273,7 +273,11 @@ impl DictationManager {
         self.result_rx = Some(rx);
         self.state = DictationState::Transcribing;
 
-        let transcriber = WhisperTranscriber::new();
+        // Clone (cheap — two Option<PathBuf>) rather than constructing a
+        // fresh transcriber. Constructing one calls find_model + find_whisper_cli
+        // and does post-download integrity verification on first run; we
+        // already paid that cost when the DictationManager was created.
+        let transcriber = self.transcriber.clone();
         thread::spawn(move || {
             let result = match transcriber.transcribe(&audio_path) {
                 Ok(text) => DictationResult::Transcribed(text),
