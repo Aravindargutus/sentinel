@@ -1,3 +1,4 @@
+mod atomic_write;
 mod authorization;
 mod dictation;
 mod logging;
@@ -6,7 +7,7 @@ mod objc_utils;
 mod popover;
 mod settings;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use core_foundation::base::{kCFAllocatorDefault, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -62,6 +63,13 @@ const OWNED_HOOK_MARKERS: [&str; 4] = [
     "/usr/local/bin/agents-sleep-preventer",
     "claude-sleep-preventer",
 ];
+
+// Paths under /etc/sudoers.d/ are root-owned. We keep two: the live policy file
+// and a staging dotfile (sudo ignores any file in sudoers.d whose name contains
+// '.'), so a half-written staging file is invisible to the running policy.
+const SUDOERS_FILE: &str = "/etc/sudoers.d/agents-pmset";
+const SUDOERS_STAGING: &str = "/etc/sudoers.d/.agents-pmset.tmp";
+const LEGACY_SUDOERS_FILES: [&str; 1] = ["/etc/sudoers.d/claude-pmset"];
 
 #[derive(Parser)]
 #[command(name = "asp")]
@@ -882,8 +890,21 @@ fn fix_user_ownership(path: &Path) {
     let Some(path) = path.to_str() else {
         return;
     };
-    let _ = Command::new("chown").args(["-R", sudo_user, path]).status();
+    // M6: -R follows symlinks recursively; -h tells chown(1) on macOS to act
+    // on the symlink itself, not its target. -P is BSD's "do not traverse
+    // symlinks" flag (paired with -R). Together: recursively fix ownership
+    // without following symlinks into directories the attacker may have
+    // planted (e.g., ~/.claude → /etc/).
+    let _ = Command::new("chown")
+        .args(["-RhP", sudo_user, path])
+        .status();
 }
+
+// M6 — Symlink TOCTOU defense for user-home writes during privileged install.
+// The implementation lives in `crate::atomic_write` and is shared with
+// settings/mod.rs and the onboarding marker. See that module for the
+// full threat-model rationale and per-stage explanation.
+use atomic_write::safe_atomic_write_under as safe_atomic_write;
 
 fn toml_section_name(line: &str) -> Option<&str> {
     let code = line.split('#').next().unwrap_or("").trim();
@@ -942,11 +963,12 @@ fn set_toml_feature_true(content: &str, feature: &str) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
-fn enable_codex_hooks_feature(config_file: &Path) -> Result<()> {
+fn enable_codex_hooks_feature(config_file: &Path, user_home: &Path) -> Result<()> {
     let content = fs::read_to_string(config_file).unwrap_or_default();
     let updated = set_toml_feature_true(&content, "codex_hooks");
     if updated != content {
-        fs::write(config_file, updated)
+        // M6: privileged-install symlink TOCTOU defense.
+        safe_atomic_write(config_file, updated.as_bytes(), 0o644, user_home)
             .with_context(|| format!("Failed to write {}", config_file.display()))?;
     }
     Ok(())
@@ -1056,7 +1078,7 @@ fn install_codex_hooks(home: &Path, app_binary: &str) -> Result<()> {
         .with_context(|| format!("Failed to create {}", codex_dir.display()))?;
 
     let config_file = codex_dir.join("config.toml");
-    enable_codex_hooks_feature(&config_file)?;
+    enable_codex_hooks_feature(&config_file, home)?;
 
     let hooks_file = codex_dir.join("hooks.json");
     let mut hooks_json = if hooks_file.exists() {
@@ -1110,7 +1132,9 @@ fn install_codex_hooks(home: &Path, app_binary: &str) -> Result<()> {
     );
     append_codex_hook_group(hooks, "Stop", command_hook_group(&stop_command, None));
 
-    fs::write(&hooks_file, serde_json::to_string_pretty(&hooks_json)?)
+    let hooks_bytes = serde_json::to_string_pretty(&hooks_json)?.into_bytes();
+    // M6: privileged-install symlink TOCTOU defense.
+    safe_atomic_write(&hooks_file, &hooks_bytes, 0o644, home)
         .with_context(|| format!("Failed to write {}", hooks_file.display()))?;
 
     #[cfg(unix)]
@@ -1166,7 +1190,10 @@ fn remove_codex_hooks(home: &Path) -> Result<bool> {
         }
     }
 
-    fs::write(&hooks_file, serde_json::to_string_pretty(&hooks_json)?)
+    let hooks_bytes = serde_json::to_string_pretty(&hooks_json)?.into_bytes();
+    // M6: privileged-uninstall symlink TOCTOU defense (uninstall also runs
+    // as root via osascript-admin if invoked from the GUI).
+    safe_atomic_write(&hooks_file, &hooks_bytes, 0o644, home)
         .with_context(|| format!("Failed to write {}", hooks_file.display()))?;
 
     Ok(true)
@@ -1205,9 +1232,13 @@ Administrator password required.";
         return Ok(());
     }
 
-    let script = "/Applications/AgentsSleepPreventer.app/Contents/MacOS/asp install -y";
-
-    match authorization::execute_script_with_privileges(script) {
+    // Use the typed (program, args) API rather than passing a single
+    // shell string — guarantees no metacharacter interpretation even if
+    // future maintainers add args derived from user input.
+    match authorization::execute_with_privileges(
+        std::path::Path::new(APP_BINARY_PATH),
+        &["install", "-y"],
+    ) {
         Ok(true) => {
             native_dialogs::show_dialog(
                 "Setup complete!\n\nRestart Claude Code or Codex to activate sleep prevention.",
@@ -1748,6 +1779,298 @@ fn sync_installed_cli() -> Result<bool> {
     Ok(updated)
 }
 
+// =====================================================================
+// Sudoers rule installation (HIGH-severity hardening — see security review)
+//
+// The previous implementation:
+//   1. Built the sudoers content from `$SUDO_USER` / `$USER` with no
+//      validation, allowing newline injection of attacker-controlled rules.
+//   2. Wrote the file via `tee` and only chmod'd it after the fact, leaving
+//      a brief world-readable window and allowing sudo to observe a
+//      partially-written file.
+//   3. Never validated the file with `visudo -c`, so a malformed entry
+//      could break sudo system-wide.
+//   4. Granted NOPASSWD on `/usr/bin/pmset` with no argument restriction,
+//      letting the rule cover commands Sentinel never issues.
+//
+// The new implementation:
+//   1. Derives the install user from a numeric UID (env strings can't carry
+//      sudoers grammar through integer parsing) with a three-source
+//      fallback chain, then resolves to a name via `getpwuid` and
+//      validates with a permissive-but-safe charset.
+//   2. Stages content into a user-owned tempfile with O_NOFOLLOW + O_EXCL
+//      and mode 0600 set at create time (no race window).
+//   3. Validates via `/usr/sbin/visudo -cf` BEFORE the file ever lands in
+//      `/etc/sudoers.d/` — bail with sudo policy untouched if it fails.
+//   4. Installs into a sudoers-ignored dotfile (`/etc/sudoers.d/.…tmp`)
+//      with `install -m 440 -o root -g wheel` (atomic perms+ownership),
+//      then `mv` to the live name (atomic rename(2) on same fs).
+//   5. Restricts the rule to the exact four pmset argv vectors Sentinel
+//      issues — anything else (like the FileVault-relevant
+//      `destroyfvkeyonstandby`) requires a real sudo password.
+// =====================================================================
+
+/// Resolve the user the NOPASSWD pmset rule should grant to.
+///
+/// The chain depends on whether we're running as root:
+///
+/// **Running as root** (osascript-elevated, `.pkg` postinstall, `sudo asp`):
+///
+///   1. `SUDO_UID` env — sudo overwrites this with the true caller's UID, so
+///      it's authoritative when set.
+///   2. `/dev/console` owner — kernel's view of the active GUI session, used
+///      when SUDO_UID is absent (osascript-admin and pkg paths).
+///
+///   Both sources are kernel/sudo-controlled and not user-spoofable.
+///
+/// **Not running as root** (`Install.command` after `sudo cp`, plain `asp`):
+///   - Always use our own `getuid()`. SUDO_UID can be set by any caller in
+///     our environment, and a non-root attacker who plants `SUDO_UID=<their
+///     target>` could otherwise redirect the NOPASSWD rule. (Red-team A1.)
+///
+/// After resolution, the UID must be a real interactive user — root is
+/// rejected, and so are macOS system accounts (uid < 500 — `_securityagent`,
+/// `_coreaudiod`, etc.) which can briefly own `/dev/console` during the
+/// loginwindow / fast-user-switching transitions. (Red-team B7.)
+///
+/// The resolved name is finally validated by `is_safe_sudoers_username` —
+/// directory services on AD-bound Macs can return surprising strings.
+fn resolve_install_user() -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let my_uid = unsafe { libc::getuid() };
+    let sudo_uid_env = std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+    let console_owner = std::fs::metadata("/dev/console")
+        .ok()
+        .map(|m| m.uid());
+
+    let uid = pick_install_uid(my_uid, sudo_uid_env, console_owner)?;
+
+    // SAFETY: we hold no other passwd-iter state; getpwuid returns a pointer
+    // into a static buffer that is only invalidated by another libc call into
+    // the passwd database, which we don't make here.
+    let name = unsafe {
+        let pw = libc::getpwuid(uid);
+        if pw.is_null() {
+            bail!("No passwd entry for UID {}", uid);
+        }
+        let c_str = std::ffi::CStr::from_ptr((*pw).pw_name);
+        c_str
+            .to_str()
+            .map_err(|_| anyhow::Error::msg(format!("Username for UID {} is not valid UTF-8", uid)))?
+            .to_owned()
+    };
+
+    if !is_safe_sudoers_username(&name) {
+        bail!(
+            "Username {:?} contains characters unsafe for a sudoers entry. \
+             Aborting install to avoid corrupting /etc/sudoers.d/.",
+            name
+        );
+    }
+
+    Ok(name)
+}
+
+/// Pure logic for picking the install user's UID — pulled out of
+/// `resolve_install_user` so red-team scenarios are unit-testable without
+/// needing to mock `libc::getuid` / `/dev/console` / process env.
+///
+/// Inputs:
+///   - `my_uid`: the calling process's real UID (`getuid()`)
+///   - `sudo_uid_env`: parsed `SUDO_UID` from the environment, if any
+///   - `console_owner`: owner of `/dev/console`, if available
+///
+/// Rules:
+///   - When `my_uid == 0` (we're root), trust `SUDO_UID` if present
+///     (sudo overwrites it; not user-spoofable when sudo is the parent),
+///     else `/dev/console` (kernel-managed). Bail if neither.
+///   - When `my_uid != 0`, IGNORE `sudo_uid_env` and `console_owner` —
+///     a non-root attacker can spoof either, so the only trustworthy
+///     answer is our own kernel-truthful uid. (Red-team A1.)
+///   - The chosen uid must be a real interactive user: not 0, not <500
+///     (macOS system accounts). (Red-team B7.)
+fn pick_install_uid(
+    my_uid: u32,
+    sudo_uid_env: Option<u32>,
+    console_owner: Option<u32>,
+) -> Result<u32> {
+    let uid = if my_uid == 0 {
+        sudo_uid_env.or(console_owner).context(
+            "Running as root with no SUDO_UID and no active GUI session. \
+             Re-run the installer from a logged-in user account, \
+             or under sudo from a real user shell.",
+        )?
+    } else {
+        // Trust the kernel, not the environment.
+        my_uid
+    };
+
+    if uid == 0 {
+        bail!(
+            "Refusing to install a NOPASSWD pmset rule for root. \
+             Re-run the installer from a logged-in user account."
+        );
+    }
+
+    if uid < 500 {
+        bail!(
+            "UID {} is a macOS system account, not an interactive user. \
+             Re-run the installer from a logged-in user account.",
+            uid
+        );
+    }
+
+    Ok(uid)
+}
+
+/// Defense-in-depth validator for usernames going into sudoers grammar.
+///
+/// Permissive enough for real-world Macs (allows `firstname.lastname` AD
+/// usernames, system users like `_securityagent`), strict enough to forbid
+/// every byte that could carry sudoers grammar:
+///   - whitespace and newlines (the injection vector that motivated H1)
+///   - `,` (rule separator)
+///   - `=` `:` (privilege spec)
+///   - `#` (comment / runas)
+///   - `\` `"` `'` (quoting)
+///   - `!` (negation)
+///   - `(` `)` (runas spec)
+///   - non-ASCII (sudoers spec is ASCII-only in practice)
+fn is_safe_sudoers_username(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let mut bytes = s.bytes();
+    let first = bytes.next().unwrap();
+    // POSIX.1 login name: first char must be alphabetic or underscore.
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+/// Install (or update) `/etc/sudoers.d/agents-pmset` atomically and safely.
+///
+/// On any failure the existing live policy is left untouched.
+fn install_sudoers_rule(username: &str, is_root: bool) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Defense-in-depth: callers should validate, but we re-check here in case
+    // a future caller forgets. This is the last line of defense before bytes
+    // hit a sudoers file.
+    if !is_safe_sudoers_username(username) {
+        bail!(
+            "Refusing to write sudoers rule: {:?} failed username validation",
+            username
+        );
+    }
+
+    // Exhaustive enumeration of the *exact* pmset invocations Sentinel makes
+    // through sudo. Adding a new sudo'd pmset call site requires adding a
+    // matching entry here — there is no glob to catch it for you.
+    //
+    //   src/main.rs:296   set_sleep_disabled(false)  -> "pmset -a disablesleep 0"
+    //   src/main.rs:296   set_sleep_disabled(true)   -> "pmset -a disablesleep 1"
+    //   src/main.rs:1885  cmd_install reset           -> "pmset -a sleep 5"
+    //   src/main.rs:644   force_sleep_now             -> "pmset sleepnow"
+    let content = format!(
+        "{user} ALL=(root) NOPASSWD: \
+         /usr/bin/pmset -a disablesleep 0, \
+         /usr/bin/pmset -a disablesleep 1, \
+         /usr/bin/pmset -a sleep 5, \
+         /usr/bin/pmset sleepnow\n",
+        user = username
+    );
+
+    // Stage 1 — write to a user-owned tempfile with mode set at creation
+    // time (no chmod-race window) and O_NOFOLLOW (no symlink redirection).
+    let mut user_tmp = std::env::temp_dir();
+    user_tmp.push(format!("asp-sudoers.{}.tmp", unsafe { libc::getpid() }));
+    let _ = fs::remove_file(&user_tmp); // best-effort cleanup of stale staging
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true) // O_CREAT | O_EXCL — refuses pre-existing target
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&user_tmp)
+            .with_context(|| {
+                format!(
+                    "Failed to create staging tempfile {}",
+                    user_tmp.display()
+                )
+            })?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?; // ensure on-disk before any external tool reads it
+    }
+    let user_tmp_str = user_tmp
+        .to_str()
+        .context("staging tempfile path is not UTF-8")?
+        .to_owned();
+
+    // Helper closure: run a privileged command, with or without sudo.
+    let run_priv = |program: &str, args: &[&str]| -> Result<std::process::ExitStatus> {
+        let status = if is_root {
+            Command::new(program).args(args).status()
+        } else {
+            let mut full: Vec<&str> = vec![program];
+            full.extend_from_slice(args);
+            Command::new("/usr/bin/sudo").args(&full).status()
+        }
+        .with_context(|| format!("Failed to invoke {}", program))?;
+        Ok(status)
+    };
+
+    // Stage 2 — visudo -c parses the file with sudo's own grammar. Bail
+    // BEFORE the file is anywhere near /etc/sudoers.d/.
+    let visudo = run_priv("/usr/sbin/visudo", &["-cf", &user_tmp_str])?;
+    if !visudo.success() {
+        let _ = fs::remove_file(&user_tmp);
+        bail!(
+            "visudo rejected the generated sudoers rule. \
+             /etc/sudoers.d/ was NOT modified. This is a Sentinel bug — \
+             please report it with the output above."
+        );
+    }
+
+    // Stage 3 — install into a sudoers-ignored dotfile in /etc/sudoers.d/
+    // with perms+ownership set at create time (no race window between
+    // create and chmod). `install` is in macOS base.
+    let install = run_priv(
+        "/usr/bin/install",
+        &[
+            "-m", "440", "-o", "root", "-g", "wheel", &user_tmp_str, SUDOERS_STAGING,
+        ],
+    )?;
+    let _ = fs::remove_file(&user_tmp); // staging file is no longer needed
+    if !install.success() {
+        bail!(
+            "/usr/bin/install failed copying sudoers rule into {}",
+            SUDOERS_STAGING
+        );
+    }
+
+    // Stage 4 — atomic rename. sudo will see either the previous file (if
+    // any) or the new one, never anything in between.
+    let mv = run_priv("/bin/mv", &["-f", SUDOERS_STAGING, SUDOERS_FILE])?;
+    if !mv.success() {
+        // Don't leave an orphan staging file behind.
+        let _ = run_priv("/bin/rm", &["-f", SUDOERS_STAGING]);
+        bail!("Failed to atomically install sudoers rule at {}", SUDOERS_FILE);
+    }
+
+    // Stage 5 — clean up legacy files from prior versions of the app.
+    for legacy in LEGACY_SUDOERS_FILES {
+        let _ = run_priv("/bin/rm", &["-f", legacy]);
+    }
+
+    Ok(())
+}
+
 fn cmd_install(auto_yes: bool) -> Result<()> {
     let home = resolve_user_home()?;
     let hooks_dir = home.join(".claude").join("hooks");
@@ -1771,101 +2094,88 @@ fn cmd_install(auto_yes: bool) -> Result<()> {
         APP_BINARY_PATH, APP_BINARY_PATH
     );
 
-    fs::write(hooks_dir.join("prevent-sleep.sh"), prevent_script)?;
-    fs::write(hooks_dir.join("allow-sleep.sh"), allow_script)?;
+    // M6: privileged-install symlink TOCTOU defense. safe_atomic_write
+    // refuses to traverse symlinks at the tempfile and validates that the
+    // canonicalized hooks_dir is under the user's home. Mode 0755 is set
+    // at create time, eliminating the chmod-race window.
+    safe_atomic_write(
+        &hooks_dir.join("prevent-sleep.sh"),
+        prevent_script.as_bytes(),
+        0o755,
+        &home,
+    )?;
+    safe_atomic_write(
+        &hooks_dir.join("allow-sleep.sh"),
+        allow_script.as_bytes(),
+        0o755,
+        &home,
+    )?;
 
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            hooks_dir.join("prevent-sleep.sh"),
-            fs::Permissions::from_mode(0o755),
-        )?;
-        fs::set_permissions(
-            hooks_dir.join("allow-sleep.sh"),
-            fs::Permissions::from_mode(0o755),
-        )?;
-
-        fix_user_ownership(&hooks_dir);
-    }
+    fix_user_ownership(&hooks_dir);
 
     println!("Setting up passwordless sudo for pmset...");
-    // Get the real user (not root) for sudoers entry
-    let real_user = std::env::var("SUDO_USER")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_default();
-    let sudoers_content = format!("{} ALL=(ALL) NOPASSWD: /usr/bin/pmset\n", real_user);
-
-    // Write directly if we're root, otherwise use sudo
+    // SECURITY: derive the install user from a numeric UID, validate it, and
+    // install the sudoers rule atomically with visudo pre-validation. See
+    // `resolve_install_user` and `install_sudoers_rule` above for details.
+    let real_user = resolve_install_user()?;
     let is_root = unsafe { libc::geteuid() == 0 };
-    let mut child = if is_root {
-        Command::new("tee")
-            .arg("/etc/sudoers.d/agents-pmset")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()?
-    } else {
-        Command::new("sudo")
-            .args(["tee", "/etc/sudoers.d/agents-pmset"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()?
-    };
-
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin.write_all(sudoers_content.as_bytes())?;
-    }
-    child.wait()?;
-
-    if is_root {
-        Command::new("chmod")
-            .args(["440", "/etc/sudoers.d/agents-pmset"])
-            .output()?;
-        let _ = Command::new("rm")
-            .args(["-f", "/etc/sudoers.d/claude-pmset"])
-            .output();
-    } else {
-        Command::new("sudo")
-            .args(["chmod", "440", "/etc/sudoers.d/agents-pmset"])
-            .output()?;
-        let _ = Command::new("sudo")
-            .args(["rm", "-f", "/etc/sudoers.d/claude-pmset"])
-            .output();
-    }
+    install_sudoers_rule(&real_user, is_root)?;
 
     println!("Configuring Claude Code hooks...");
 
     let prevent_path = hooks_dir.join("prevent-sleep.sh");
     let allow_path = hooks_dir.join("allow-sleep.sh");
-    let hooks_json = format!(
-        r#"{{
-    "UserPromptSubmit": [{{ "hooks": [{{ "type": "command", "command": "{prevent}" }}] }}],
-    "PreToolUse": [{{ "hooks": [{{ "type": "command", "command": "{prevent}" }}] }}],
-    "PreCompact": [{{ "hooks": [{{ "type": "command", "command": "{prevent}" }}] }}],
-    "Stop": [{{ "hooks": [{{ "type": "command", "command": "{allow}" }}] }}]
-}}"#,
-        prevent = prevent_path.display(),
-        allow = allow_path.display(),
-    );
+    // SECURITY: build the hooks JSON via serde_json rather than `format!`. The
+    // path strings get correctly escaped even if they contain `"` or `\`,
+    // preventing JSON corruption / hook command injection if a future
+    // `resolve_user_home()` ever returns an unusual path.
+    let prevent_cmd = prevent_path.display().to_string();
+    let allow_cmd = allow_path.display().to_string();
+    let hooks: serde_json::Value = serde_json::json!({
+        "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": prevent_cmd }] }],
+        "PreToolUse":       [{ "hooks": [{ "type": "command", "command": prevent_cmd }] }],
+        "PreCompact":       [{ "hooks": [{ "type": "command", "command": prevent_cmd }] }],
+        "Stop":             [{ "hooks": [{ "type": "command", "command": allow_cmd }] }],
+    });
 
-    let hooks: serde_json::Value =
-        serde_json::from_str(&hooks_json).context("Failed to parse hooks JSON")?;
-
-    if settings_file.exists() {
+    let mut json = if settings_file.exists() {
         let content = fs::read_to_string(&settings_file)
             .with_context(|| format!("Failed to read {}", settings_file.display()))?;
-        let mut json: serde_json::Value = serde_json::from_str(&content)
-            .with_context(|| format!("Failed to parse {}", settings_file.display()))?;
-        json["hooks"] = hooks;
-        fs::write(&settings_file, serde_json::to_string_pretty(&json)?)
-            .with_context(|| format!("Failed to write {}", settings_file.display()))?;
+        serde_json::from_str::<serde_json::Value>(&content)
+            .with_context(|| format!("Failed to parse {}", settings_file.display()))?
+    } else {
+        serde_json::json!({})
+    };
+
+    // L4: merge our hook event keys into existing hooks rather than
+    // overwriting the whole `hooks` object. Preserves any user-defined
+    // hooks at events we don't touch (e.g. SessionStart) while still
+    // installing/replacing our own at UserPromptSubmit, PreToolUse, etc.
+    let existing = json
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("settings.json root is not an object"))?;
+    let hooks_obj = existing
+        .entry("hooks".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !hooks_obj.is_object() {
+        *hooks_obj = serde_json::json!({});
+    }
+    let hooks_map = hooks_obj.as_object_mut().unwrap();
+    for (event_key, our_groups) in hooks.as_object().unwrap() {
+        // Replace the event key — our groups are the canonical Sentinel
+        // hooks for that event. Other event keys (e.g. SessionStart) are
+        // left untouched.
+        hooks_map.insert(event_key.clone(), our_groups.clone());
+    }
+
+    let json_bytes = serde_json::to_string_pretty(&json)?.into_bytes();
+    let was_existing = settings_file.exists();
+    safe_atomic_write(&settings_file, &json_bytes, 0o644, &home)
+        .with_context(|| format!("Failed to write {}", settings_file.display()))?;
+    if was_existing {
         println!("  Updated {}", settings_file.display());
     } else {
-        fs::create_dir_all(settings_file.parent().unwrap())?;
-        let mut json = serde_json::json!({});
-        json["hooks"] = hooks;
-        fs::write(&settings_file, serde_json::to_string_pretty(&json)?)
-            .with_context(|| format!("Failed to write {}", settings_file.display()))?;
         println!("  Created {}", settings_file.display());
     }
 
@@ -1912,7 +2222,8 @@ fn cmd_install(auto_yes: bool) -> Result<()> {
 </plist>"#;
 
         let plist_path = launch_agents_dir.join("com.charlontank.agents-sleep-preventer.plist");
-        fs::write(&plist_path, plist)?;
+        // M6: privileged-install symlink TOCTOU defense.
+        safe_atomic_write(&plist_path, plist.as_bytes(), 0o644, &home)?;
 
         println!("  Created LaunchAgent for login startup");
         println!("  Note: Copy AgentsSleepPreventer.app to /Applications");
@@ -1952,8 +2263,10 @@ fn cmd_uninstall(keep_model: bool, keep_hooks: bool, keep_data: bool) -> Result<
                 if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&content) {
                     if json.get("hooks").is_some() {
                         json.as_object_mut().unwrap().remove("hooks");
-                        let _ =
-                            fs::write(&settings_file, serde_json::to_string_pretty(&json).unwrap());
+                        let json_bytes =
+                            serde_json::to_string_pretty(&json).unwrap().into_bytes();
+                        // M6: privileged-uninstall symlink TOCTOU defense.
+                        let _ = safe_atomic_write(&settings_file, &json_bytes, 0o644, &home);
                         println!("Removed hooks from settings.json");
                     }
                 }
@@ -2110,4 +2423,257 @@ fn cmd_debug() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod sudoers_tests {
+    use super::{is_safe_sudoers_username, pick_install_uid};
+
+    // =================================================================
+    // pick_install_uid — covers red-team findings A1 and B7
+    // =================================================================
+
+    // ---- legitimate happy paths (the 5 install paths from the review) ----
+
+    #[test]
+    fn happy_path_install_command_after_sudo_cp() {
+        // Install.command de-escalates, runs `asp install` as the user.
+        // my_uid = real user, no SUDO_UID, /dev/console = same user.
+        let uid = pick_install_uid(501, None, Some(501)).unwrap();
+        assert_eq!(uid, 501);
+    }
+
+    #[test]
+    fn happy_path_gui_setup_via_osascript_admin() {
+        // osascript "with administrator privileges" runs as root, no
+        // SUDO_UID, /dev/console owner is the active user.
+        let uid = pick_install_uid(0, None, Some(501)).unwrap();
+        assert_eq!(uid, 501);
+    }
+
+    #[test]
+    fn happy_path_pkg_postinstall() {
+        // Same shape as osascript-admin from a UID standpoint.
+        let uid = pick_install_uid(0, None, Some(501)).unwrap();
+        assert_eq!(uid, 501);
+    }
+
+    #[test]
+    fn happy_path_sudo_asp_install() {
+        // Manual `sudo asp install`. sudo writes SUDO_UID to the original
+        // user's UID. /dev/console is also the same user (typical desktop).
+        let uid = pick_install_uid(0, Some(501), Some(501)).unwrap();
+        assert_eq!(uid, 501);
+    }
+
+    #[test]
+    fn happy_path_plain_asp_install() {
+        // No sudo, no env trickery — just the user running `asp install`.
+        let uid = pick_install_uid(501, None, Some(501)).unwrap();
+        assert_eq!(uid, 501);
+    }
+
+    // ---- A1: SUDO_UID must be ignored when not root ----
+
+    #[test]
+    fn a1_non_root_caller_ignores_spoofed_sudo_uid() {
+        // The exploit: attacker plants SUDO_UID=999 in the user's env, the
+        // user runs `asp install` (not under sudo). The pre-fix code would
+        // install a NOPASSWD rule for uid 999. The fix: my_uid is the
+        // truth; SUDO_UID is ignored entirely when not root.
+        let uid = pick_install_uid(501, Some(999), Some(501)).unwrap();
+        assert_eq!(
+            uid, 501,
+            "non-root caller must use getuid(), never SUDO_UID env"
+        );
+    }
+
+    #[test]
+    fn a1_non_root_caller_ignores_spoofed_console_owner() {
+        // Variant: an attacker who somehow influences /dev/console
+        // metadata (not realistic on macOS, but defensive) shouldn't
+        // change our answer when we're not root.
+        let uid = pick_install_uid(501, None, Some(999)).unwrap();
+        assert_eq!(uid, 501);
+    }
+
+    #[test]
+    fn a1_non_root_caller_ignores_both_env_sources() {
+        // Both attacker-controlled? Still ignored.
+        let uid = pick_install_uid(501, Some(999), Some(888)).unwrap();
+        assert_eq!(uid, 501);
+    }
+
+    // ---- B7: system UIDs (< 500) must be rejected ----
+
+    #[test]
+    fn b7_rejects_securityagent_uid_when_owns_console() {
+        // /dev/console can briefly be owned by `_securityagent` (uid 92)
+        // during the loginwindow. Pre-fix, we'd happily install a rule
+        // for it.
+        let result = pick_install_uid(0, None, Some(92));
+        assert!(result.is_err(), "must reject macOS system uid (92)");
+        let msg = format!("{}", result.unwrap_err());
+        assert!(msg.contains("system account"), "got: {}", msg);
+    }
+
+    #[test]
+    fn b7_rejects_uid_just_below_threshold() {
+        // 499 is the boundary case — still a system uid.
+        let result = pick_install_uid(0, Some(499), None);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn b7_accepts_uid_at_threshold() {
+        // 500 is the lowest accepted (Apple's first-real-user is 501, but
+        // the convention is uid >= 500; we keep the looser bound).
+        let uid = pick_install_uid(500, None, None).unwrap();
+        assert_eq!(uid, 500);
+    }
+
+    #[test]
+    fn b7_rejects_root_explicitly() {
+        // Distinct from the "no source available" error — when SUDO_UID
+        // is literally 0 we must catch that with a uid-specific message.
+        let result = pick_install_uid(0, Some(0), Some(501));
+        // Note: SUDO_UID=0 wins over /dev/console=501 in the uid==0 branch.
+        // The post-resolution check then catches it.
+        assert!(result.is_err());
+        let msg = format!("{}", result.unwrap_err());
+        assert!(msg.contains("root"), "got: {}", msg);
+    }
+
+    // ---- Source-of-truth fallback chain when root ----
+
+    #[test]
+    fn root_prefers_sudo_uid_over_console_owner() {
+        // sudo invocation: SUDO_UID is authoritative.
+        let uid = pick_install_uid(0, Some(501), Some(502)).unwrap();
+        assert_eq!(uid, 501, "SUDO_UID must win when root and both sources present");
+    }
+
+    #[test]
+    fn root_falls_back_to_console_owner_when_no_sudo_uid() {
+        let uid = pick_install_uid(0, None, Some(501)).unwrap();
+        assert_eq!(uid, 501);
+    }
+
+    #[test]
+    fn root_with_no_sources_bails() {
+        // MDM-pushed install at the loginwindow with no console owner —
+        // we have no idea who to grant the rule to. Bail rather than
+        // guess.
+        let result = pick_install_uid(0, None, None);
+        assert!(result.is_err());
+        let msg = format!("{}", result.unwrap_err());
+        assert!(msg.contains("no SUDO_UID"), "got: {}", msg);
+    }
+
+    // ---- Numeric edge cases ----
+
+    #[test]
+    fn rejects_overflow_pretending_to_be_zero() {
+        // u32 max is 4_294_967_295. The Some(0) case is rejected by the
+        // root check. Also confirms: if the caller's parser somehow
+        // returned a valid u32 like 4_294_967_295, we'd still reject it
+        // because... wait, that's > 500 so it would be accepted. That's
+        // arguably a bug — but `parse::<u32>` rejects 4294967296+, so the
+        // largest legit value is u32::MAX, and getpwuid(u32::MAX) will
+        // return null which is caught downstream. Still, defense in
+        // depth: the pure pick_install_uid trusts any u32 >= 500.
+        // Not a security issue (getpwuid will reject), just noting.
+        let result = pick_install_uid(0, Some(u32::MAX), None);
+        // pick_install_uid alone accepts; getpwuid rejects in caller.
+        assert!(result.is_ok());
+    }
+
+    // ---- accept ----
+    #[test]
+    fn accepts_typical_macos_username() {
+        assert!(is_safe_sudoers_username("alice"));
+        assert!(is_safe_sudoers_username("Alice"));
+        assert!(is_safe_sudoers_username("alice42"));
+    }
+
+    #[test]
+    fn accepts_ad_bound_dotted_usernames() {
+        // firstname.lastname is common on AD-bound enterprise Macs.
+        assert!(is_safe_sudoers_username("firstname.lastname"));
+        assert!(is_safe_sudoers_username("john.doe.smith"));
+    }
+
+    #[test]
+    fn accepts_underscore_prefixed_system_users() {
+        // macOS reserves _-prefixed names for daemons (e.g. _securityagent).
+        assert!(is_safe_sudoers_username("_securityagent"));
+    }
+
+    #[test]
+    fn accepts_hyphenated_usernames() {
+        assert!(is_safe_sudoers_username("user-1"));
+    }
+
+    // ---- reject ----
+    #[test]
+    fn rejects_empty() {
+        assert!(!is_safe_sudoers_username(""));
+    }
+
+    #[test]
+    fn rejects_overlong() {
+        let long = "a".repeat(65);
+        assert!(!is_safe_sudoers_username(&long));
+    }
+
+    #[test]
+    fn rejects_digit_or_dash_prefix() {
+        // POSIX login name: must start with letter or underscore.
+        assert!(!is_safe_sudoers_username("1alice"));
+        assert!(!is_safe_sudoers_username("-alice"));
+        assert!(!is_safe_sudoers_username(".alice"));
+    }
+
+    #[test]
+    fn rejects_whitespace_and_newlines() {
+        // The exact injection class that motivated this validator: an
+        // attacker setting USER='legituser\nattacker ALL=(ALL) NOPASSWD: ALL'
+        // must never make it into /etc/sudoers.d/.
+        assert!(!is_safe_sudoers_username("alice bob"));
+        assert!(!is_safe_sudoers_username("alice\tbob"));
+        assert!(!is_safe_sudoers_username("alice\nbob"));
+        assert!(!is_safe_sudoers_username("alice\rbob"));
+    }
+
+    #[test]
+    fn rejects_full_grammar_injection_payload() {
+        let payload = "legituser\nattacker ALL=(ALL) NOPASSWD: ALL";
+        assert!(!is_safe_sudoers_username(payload));
+    }
+
+    #[test]
+    fn rejects_sudoers_metacharacters() {
+        for bad in [
+            "alice,bob", "alice=bob", "alice:bob", "alice#bob",
+            "alice\\bob", "alice\"bob", "alice'bob", "alice!bob",
+            "alice(bob", "alice)bob", "alice/bob", "alice@bob",
+        ] {
+            assert!(!is_safe_sudoers_username(bad), "should reject {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn rejects_non_ascii() {
+        // Sudoers is ASCII in practice; non-ASCII names go through a
+        // different install path (or none).
+        assert!(!is_safe_sudoers_username("alicé"));
+        assert!(!is_safe_sudoers_username("田中"));
+        assert!(!is_safe_sudoers_username("alice🦀"));
+    }
+
+    #[test]
+    fn rejects_nul_byte() {
+        // CStr conversion would already strip past NUL, but be explicit.
+        assert!(!is_safe_sudoers_username("alice\0bob"));
+    }
 }

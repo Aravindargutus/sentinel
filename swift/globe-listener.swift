@@ -114,7 +114,24 @@ func main() {
     CGEvent.tapEnable(tap: tap, enable: true)
     fputs("DEBUG: Event tap enabled and added to run loop\n", stderr)
 
-    // Handle SIGTERM gracefully
+    // L6: handle SIGTERM gracefully without losing signals during init.
+    //
+    // The previous version called signal(SIGTERM, SIG_IGN), then created
+    // and resumed a DispatchSource. A SIGTERM arriving between SIG_IGN
+    // and signalSource.resume() would be silently ignored (because of
+    // SIG_IGN) and never delivered to the dispatch source — the process
+    // would survive what should have been a graceful shutdown.
+    //
+    // Fix: block SIGTERM before either step using sigprocmask, configure
+    // the handlers, then unblock. Any SIGTERM that arrives during init
+    // is queued by the kernel and delivered the moment we unblock —
+    // dispatch source picks it up cleanly.
+    var blockMask = sigset_t()
+    sigemptyset(&blockMask)
+    sigaddset(&blockMask, SIGTERM)
+    var oldMask = sigset_t()
+    sigprocmask(SIG_BLOCK, &blockMask, &oldMask)
+
     signal(SIGTERM, SIG_IGN)
     let signalSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     signalSource.setEventHandler {
@@ -122,6 +139,10 @@ func main() {
         exit(0)
     }
     signalSource.resume()
+
+    // Restore original signal mask. Any SIGTERM that arrived during the
+    // blocked window is delivered now, observed by the dispatch source.
+    sigprocmask(SIG_SETMASK, &oldMask, nil)
 
     // Signal ready
     print("READY")

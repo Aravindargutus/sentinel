@@ -35,6 +35,7 @@ objc = "0.2"        # Objective-C runtime
 block = "0.1"       # Objective-C blocks for completion handlers
 core-graphics = "0.24"  # CGEventTap for key monitoring
 dispatch = "0.2"
+sha2 = "0.10"       # SHA-256 verification of the downloaded Whisper model
 
 [features]
 # Declared (not gated) because the transitive `objc` 0.2.7 crate uses

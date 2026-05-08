@@ -10,12 +10,14 @@ echo ""
 echo "→ Copying app to /Applications..."
 cp -R "$(dirname "$0")/AgentsSleepPreventer.app" /Applications/
 
-# Copy CLI to /usr/local/bin
+# Copy CLI to /usr/local/bin. Use `install -m` instead of `cp` + `chmod`
+# so the mode is set at create time — eliminates the brief race window
+# where the file is on disk with the source's mode bits but not yet
+# chmod'd. (L2 from the security review.)
 echo "→ Installing CLI tool..."
-sudo mkdir -p /usr/local/bin
-sudo cp "/Applications/AgentsSleepPreventer.app/Contents/MacOS/asp" /usr/local/bin/asp
-sudo cp "/Applications/AgentsSleepPreventer.app/Contents/MacOS/asp" /usr/local/bin/agents-sleep-preventer
-sudo chmod +x /usr/local/bin/asp /usr/local/bin/agents-sleep-preventer
+sudo install -d -m 755 /usr/local/bin
+sudo install -m 755 "/Applications/AgentsSleepPreventer.app/Contents/MacOS/asp" /usr/local/bin/asp
+sudo install -m 755 "/Applications/AgentsSleepPreventer.app/Contents/MacOS/asp" /usr/local/bin/agents-sleep-preventer
 
 # Run install
 echo "→ Configuring Claude Code hooks..."
